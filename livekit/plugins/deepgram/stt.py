@@ -622,6 +622,7 @@ class SpeechStream(stt.SpeechStream):
     async def _run(self) -> None:
         closing_ws = False
         close_sent = asyncio.Event()
+        summary_received = False
 
         async def keepalive_task(ws: aiohttp.ClientWebSocketResponse) -> None:
             # if we want to keep the connection alive even if no audio is sent,
@@ -695,7 +696,7 @@ class SpeechStream(stt.SpeechStream):
 
         @utils.log_exceptions(logger=logger)
         async def recv_task(ws: aiohttp.ClientWebSocketResponse) -> None:
-            nonlocal closing_ws
+            nonlocal summary_received
             monitor = utils.aio.WebSocketMonitor(
                 ws, liveness_timeout=self._conn_options.liveness_timeout
             )
@@ -706,9 +707,13 @@ class SpeechStream(stt.SpeechStream):
                     aiohttp.WSMsgType.CLOSE,
                     aiohttp.WSMsgType.CLOSING,
                 ):
-                    # close is expected, see SpeechStream.aclose
-                    # or when the agent session ends, the http session is closed
-                    if closing_ws or self._session.closed:
+                    # when the agent session ends, the http session is closed.
+                    # after CloseStream, Deepgram sends the remaining results, then Metadata,
+                    # then closes. any other close may have dropped results.
+                    # https://developers.deepgram.com/docs/close-stream
+                    if self._session.closed or (
+                        closing_ws and (summary_received or ws.close_code == aiohttp.WSCloseCode.OK)
+                    ):
                         return
 
                     # this will trigger a reconnection, see the _run loop
@@ -719,7 +724,7 @@ class SpeechStream(stt.SpeechStream):
                     )
 
                 if msg.type == aiohttp.WSMsgType.ERROR:
-                    if closing_ws or self._session.closed:
+                    if summary_received or self._session.closed:
                         return
 
                     # Preserve the underlying transport error.
@@ -734,6 +739,8 @@ class SpeechStream(stt.SpeechStream):
                     self._process_stream_event(data)
                     if data.get("type") in ("SpeechStarted", "Results", "UtteranceEnd"):
                         self._mark_provider_progress()
+                    elif closing_ws and data.get("type") == "Metadata":
+                        summary_received = True
                 except Exception:
                     logger.exception("failed to process deepgram message")
 
